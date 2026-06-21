@@ -1,0 +1,115 @@
+services:
+  # ── Dummy APIs ──────────────────────────────────────────────
+  primary-api:
+    build:
+      context: ./dummy-apis
+      args:
+        API_TYPE: primary
+    container_name: primary-api
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  secondary-api:
+    build:
+      context: ./dummy-apis
+      args:
+        API_TYPE: secondary
+    container_name: secondary-api
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ── Toxiproxy ───────────────────────────────────────────────
+  # Sits between Sentinel and the Primary API.
+  # Admin API: port 8474 (exposed to host for chaos scripts)
+  # Proxy listen: port 18081 (internal, configured by setup script)
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:latest
+    container_name: toxiproxy
+    ports:
+      - "8474:8474"   # Admin API — used by inject.sh / reset.sh
+    expose:
+      - "18081"       # Proxy listen port (internal only)
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8474/version"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  # One-shot container: creates the Toxiproxy proxy definition
+  toxiproxy-setup:
+    image: curlimages/curl:latest
+    container_name: toxiproxy-setup
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+    volumes:
+      - ./chaos:/chaos:ro
+    entrypoint: ["sh", "/chaos/setup.sh"]
+    environment:
+      TOXIPROXY_HOST: toxiproxy
+    networks:
+      - sentinel-network
+    restart: "no"
+
+  # ── Sentinel Backend ────────────────────────────────────────
+  sentinel-backend:
+    build:
+      context: ./backend
+    container_name: sentinel-backend
+    environment:
+      PRIMARY_URL: http://toxiproxy:18081
+      SECONDARY_URL: http://secondary-api:8082
+      LISTEN_ADDR: ":8080"
+      REQUEST_TIMEOUT: 200ms
+      CB_FAILURE_THRESHOLD: "0.5"
+      CB_MIN_REQUESTS: "5"
+      CB_OPEN_DURATION: 15s
+      CB_WINDOW_SIZE: 10s
+      CB_NUM_BUCKETS: "10"
+      MAX_CONCURRENT_REQUESTS: "500"
+    mem_limit: 128m
+    depends_on:
+      toxiproxy-setup:
+        condition: service_completed_successfully
+      secondary-api:
+        condition: service_started
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ── React Frontend ──────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+    container_name: sentinel-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - sentinel-backend
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ── Load Generator (optional) ───────────────────────────────
+  # Run with: docker compose run loadgen
+  loadgen:
+    build:
+      context: ./backend
+    container_name: sentinel-loadgen
+    entrypoint: ["/loadgen"]
+    command: ["-url", "http://sentinel-backend:8080/test", "-concurrency", "50", "-duration", "30s", "-rps", "100"]
+    depends_on:
+      - sentinel-backend
+    networks:
+      - sentinel-network
+    profiles:
+      - tools
+
+networks:
+  sentinel-network:
+    driver: bridge
