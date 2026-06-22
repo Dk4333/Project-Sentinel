@@ -34,11 +34,6 @@ services:
     networks:
       - sentinel-network
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8474/version"]
-      interval: 2s
-      timeout: 2s
-      retries: 10
 
   # One-shot container: creates the Toxiproxy proxy definition
   toxiproxy-setup:
@@ -46,7 +41,7 @@ services:
     container_name: toxiproxy-setup
     depends_on:
       toxiproxy:
-        condition: service_healthy
+        condition: service_started
     volumes:
       - ./chaos:/chaos:ro
     entrypoint: ["sh", "/chaos/setup.sh"]
